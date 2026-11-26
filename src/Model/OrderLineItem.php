@@ -35,6 +35,7 @@ class OrderLineItem implements SavableInterface
     private ?string $trackingType = null;
     #[OneToOne(targetModel: Company::class), FieldName('company_id')]
     private ?Company $company = null;
+    private ?float $commissionRate = null;
 
     public function getId(): ?int
     {
@@ -186,5 +187,15 @@ class OrderLineItem implements SavableInterface
     public function getLineTotalIncVat(): float
     {
         return $this->getLineTotal() + $this->getLineVatTotal();
+    }
+
+    public function getCommissionRate(): ?float
+    {
+        return $this->commissionRate;
+    }
+
+    public function setCommissionRate(?float $commissionRate): void
+    {
+        $this->commissionRate = $commissionRate;
     }
 }
