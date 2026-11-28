@@ -1,0 +1,6 @@
+cart_release_expired_holds:
+  description: Release expired cart stock holds
+  expression: '*/5 * * * *'
+  command: 'cart:release-expired-holds'
+  timeout: 60
+  without_overlapping: true

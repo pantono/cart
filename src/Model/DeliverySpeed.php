@@ -6,6 +6,9 @@ use Pantono\Contracts\Attributes\DatabaseTable;
 use Pantono\Contracts\Attributes\Database\OneToMany;
 use Pantono\Contracts\Application\Interfaces\SavableInterface;
 use Pantono\Database\Traits\SavableModel;
+use Pantono\Customers\Model\Company;
+use Pantono\Contracts\Attributes\Database\OneToOne;
+use Pantono\Contracts\Attributes\FieldName;
 
 #[DatabaseTable('delivery_speed')]
 class DeliverySpeed implements SavableInterface
@@ -15,6 +18,8 @@ class DeliverySpeed implements SavableInterface
     private ?int $id = null;
     private string $name;
     private bool $live;
+    #[OneToOne(targetModel: Company::class), FieldName('company_id')]
+    private ?Company $company = null;
     /**
      * @var DeliveryCost[]
      */
@@ -49,6 +54,16 @@ class DeliverySpeed implements SavableInterface
     public function setLive(bool $live): void
     {
         $this->live = $live;
+    }
+
+    public function getCompany(): ?Company
+    {
+        return $this->company;
+    }
+
+    public function setCompany(?Company $company): void
+    {
+        $this->company = $company;
     }
 
     /**

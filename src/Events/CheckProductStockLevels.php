@@ -29,10 +29,7 @@ class CheckProductStockLevels implements EventSubscriberInterface
     {
         $product = $event->getVersion()->getParentProduct();
         if ($product) {
-            $stockHolding = $product->getStockHolding();
-            $pending = $this->cart->getStockReservationCountForProductId($product->getId());
-
-            if ($pending + $event->getQuantity() > $stockHolding) {
+            if ($event->getQuantity() > $this->cart->getAvailableStock($product, $event->getCart())) {
                 throw new NotEnoughStock('Sorry, not enough stock available');
             }
         }

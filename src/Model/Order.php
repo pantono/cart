@@ -252,6 +252,14 @@ class Order implements SavableInterface
         return $items;
     }
 
+    /** @return OrderLineItem[] */
+    public function getLinesForCompany(?int $companyId): array
+    {
+        return array_values(array_filter($this->getItems(), fn(OrderLineItem $item) =>
+            ($item->getType()?->isProduct() || $item->getType()?->isDelivery()) && $item->getCompany()?->getId() === $companyId
+        ));
+    }
+
     /**
      * @return OrderLineItem[]
      */
@@ -356,7 +364,13 @@ class Order implements SavableInterface
         $this->notes = $notes;
     }
 
+    /** @deprecated Use getPaymentTotalPence() instead. */
     public function getPaymentTotal(): float
+    {
+        return $this->getPaymentTotalPence();
+    }
+
+    public function getPaymentTotalPence(): int
     {
         $total = 0;
         foreach ($this->getPayments() as $payment) {
@@ -367,9 +381,14 @@ class Order implements SavableInterface
         return $total;
     }
 
+    public function getGrandTotalPence(): int
+    {
+        return (int) round($this->getGrandTotal() * 100);
+    }
+
     public function isPaid(): bool
     {
-        return $this->getPaymentTotal() >= $this->getGrandTotal();
+        return $this->getPaymentTotalPence() >= $this->getGrandTotalPence();
     }
 
     public function addPayment(Payment $payment): void

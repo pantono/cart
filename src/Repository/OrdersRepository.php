@@ -12,6 +12,58 @@ use Pantono\Payments\Model\Payment;
 class OrdersRepository extends DefaultRepository
 {
 
+    public function restock(int $lineId, int $orderId, int $productId, int $quantity, ?string $reason): int
+    {
+        if ($quantity < 1) {
+            throw new \InvalidArgumentException('Restock quantity must be positive');
+        }
+        $line = $this->getDb()->createQueryBuilder()->update($this->pt('order_line_item'))
+            ->set('restocked_quantity', 'COALESCE(restocked_quantity, 0) + :quantity')
+            ->where('id = :id')->andWhere('order_id = :order_id')
+            ->andWhere('product_version_id IN (SELECT id FROM ' . $this->pt('product_version') . ' WHERE product_id = :product_id)')
+            ->andWhere('COALESCE(restocked_quantity, 0) + :amount <= COALESCE(deducted_stock_quantity, 0)')
+            ->andWhere('COALESCE(restocked_quantity, 0) + :amount2 <= quantity')
+            ->setParameter('quantity', $quantity)->setParameter('amount', $quantity)->setParameter('amount2', $quantity)
+            ->setParameter('id', $lineId)->setParameter('order_id', $orderId)->setParameter('product_id', $productId);
+        if ($line->executeStatement() !== 1) {
+            throw new \InvalidArgumentException('Restock exceeds verified deductions or line does not exist');
+        }
+        $updated = $this->getDb()->createQueryBuilder()->update($this->pt('product'))
+            ->set('stock_holding', 'stock_holding + :quantity')->where('id = :id')
+            ->setParameter('quantity', $quantity)->setParameter('id', $productId)->executeStatement();
+        if ($updated !== 1) {
+            throw new \RuntimeException('Product not found for restock');
+        }
+        $this->getDb()->insert($this->pt('product_stock_movement'), [
+            'product_id' => $productId, 'order_id' => $orderId,
+            'date' => (new \DateTimeImmutable())->format('Y-m-d H:i:s'),
+            'value' => $quantity, 'comments' => $reason ?? 'Order restock',
+        ]);
+        $row = $this->getDb()->fetchRow($this->getDb()->select('restocked_quantity')->from($this->pt('order_line_item'))->where('id = :id')->setParameter('id', $lineId));
+        return (int)$row['restocked_quantity'];
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function lockOrderLines(int $orderId): array
+    {
+        $connection = $this->getDb()->getDoctrineConnection();
+        $table = $this->pt('order_line_item');
+        $sql = 'SELECT id, status_id, quantity, restocked_quantity, deducted_stock_quantity FROM ' . $table . ' WHERE order_id = ? ORDER BY id';
+        if (!$connection->getDatabasePlatform() instanceof \Doctrine\DBAL\Platforms\SQLitePlatform) {
+            $sql .= ' FOR UPDATE';
+        }
+        return $connection->fetchAllAssociative($sql, [$orderId]);
+    }
+
+    /** @param \Pantono\Cart\Model\OrderLineItem[] $lines */
+    public function saveCancellation(Order $order, array $lines): void
+    {
+        foreach ($lines as $line) {
+            $this->getDb()->update($this->pt('order_line_item'), ['status_id' => $line->getStatus()->getId()], ['id' => $line->getId(), 'order_id' => $order->getId()]);
+        }
+        $this->getDb()->update($this->pt('order'), ['status_id' => $order->getStatus()?->getId()], ['id' => $order->getId()]);
+    }
+
     /**
      * @return array<int,mixed>
      */
@@ -93,46 +145,51 @@ class OrdersRepository extends DefaultRepository
     public function saveOrder(Order $order): void
     {
         $this->getDb()->beginTransaction();
-        $orderTable = $this->appendTablePrefix('order');
-        $id = $this->insertOrUpdate($orderTable, 'id', $order->getId(), $order->getAllData());
-        if ($id) {
-            $order->setId($id);
-        }
-
-        if (!$order->getReference()) {
-            $prefix = ConfigHelper::getConfigValue('order.reference_prefix', 'REF');
-            $order->setReference($prefix . $order->getId());
-            $this->getDb()->update($orderTable, ['reference' => $order->getReference()], ['id' => $order->getId()]);
-        }
-        $itemIds = [];
-        $deleteQb = $this->getDb()->createQueryBuilder()
-            ->delete($this->appendTablePrefix('order_line_item'))
-            ->andWhere('order_id=:id')
-            ->setParameter('id', $order->getId());
-        foreach ($order->getItems() as $item) {
-            $item->setOrderId($order->getId());
-            $itemId = $this->insertOrUpdate($this->appendTablePrefix('order_line_item'), 'id', $item->getId(), $item->getAllData());
-            if ($itemId) {
-                $item->setId($itemId);
+        try {
+            $orderTable = $this->appendTablePrefix('order');
+            $id = $this->insertOrUpdate($orderTable, 'id', $order->getId(), $order->getAllData());
+            if ($id) {
+                $order->setId($id);
             }
-            $itemIds[] = $item->getId();
-        }
-        if (!empty($itemIds)) {
-            $deleteQb->andWhere('id not in (:ids)')
-                ->setParameter('ids', $itemIds, ArrayParameterType::INTEGER);
-        }
-        $deleteQb->executeQuery();
 
-        $this->getDb()->delete($this->appendTablePrefix('order_payment'), ['order_id' => $order->getId()]);
-        foreach ($order->getPayments() as $payment) {
-            $this->getDb()->insert($this->appendTablePrefix('order_payment'), ['order_id' => $order->getId(), 'payment_id' => $payment->getId()]);
-        }
+            if (!$order->getReference()) {
+                $prefix = ConfigHelper::getConfigValue('order.reference_prefix', 'REF');
+                $order->setReference($prefix . $order->getId());
+                $this->getDb()->update($orderTable, ['reference' => $order->getReference()], ['id' => $order->getId()]);
+            }
+            $itemIds = [];
+            $deleteQb = $this->getDb()->createQueryBuilder()
+                ->delete($this->appendTablePrefix('order_line_item'))
+                ->andWhere('order_id=:id')
+                ->setParameter('id', $order->getId());
+            foreach ($order->getItems() as $item) {
+                $item->setOrderId($order->getId());
+                $itemId = $this->insertOrUpdate($this->appendTablePrefix('order_line_item'), 'id', $item->getId(), $item->getAllData());
+                if ($itemId) {
+                    $item->setId($itemId);
+                }
+                $itemIds[] = $item->getId();
+            }
+            if (!empty($itemIds)) {
+                $deleteQb->andWhere('id not in (:ids)')
+                    ->setParameter('ids', $itemIds, ArrayParameterType::INTEGER);
+            }
+            $deleteQb->executeQuery();
 
-        $this->getDb()->delete($this->appendTablePrefix('order_flag'), ['order_id' => $order->getId()]);
-        foreach ($order->getFlags() as $flag) {
-            $this->getDb()->insert($this->appendTablePrefix('order_flag'), ['order_id' => $order->getId(), 'flag_type_id' => $flag->getId()]);
+            $this->getDb()->delete($this->appendTablePrefix('order_payment'), ['order_id' => $order->getId()]);
+            foreach ($order->getPayments() as $payment) {
+                $this->getDb()->insert($this->appendTablePrefix('order_payment'), ['order_id' => $order->getId(), 'payment_id' => $payment->getId()]);
+            }
+
+            $this->getDb()->delete($this->appendTablePrefix('order_flag'), ['order_id' => $order->getId()]);
+            foreach ($order->getFlags() as $flag) {
+                $this->getDb()->insert($this->appendTablePrefix('order_flag'), ['order_id' => $order->getId(), 'flag_type_id' => $flag->getId()]);
+            }
+            $this->getDb()->endTransaction();
+        } catch (\Throwable $exception) {
+            $this->getDb()->rollback();
+            throw $exception;
         }
-        $this->getDb()->endTransaction();
     }
 
     /**

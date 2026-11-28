@@ -1,0 +1,2 @@
+ReleaseExpiredHolds:
+  class: Pantono\Cart\Command\ReleaseExpiredHolds

@@ -18,6 +18,9 @@ use Pantono\Contracts\Attributes\FieldName;
 use Pantono\Locations\Model\Location;
 use Pantono\Cart\Exception\NotEnoughStock;
 use Pantono\Contracts\Attributes\Lazy;
+use Pantono\Container\StaticContainer;
+use Pantono\Core\Helper\ConfigHelper;
+use Pantono\Hydrator\Locator\StaticLocator;
 
 #[DatabaseTable('cart')]
 class Cart implements SavableInterface
@@ -60,6 +63,11 @@ class Cart implements SavableInterface
      */
     #[Locator(methodName: 'getAvailableSpeedsForCart', className: ShoppingCart::class), FieldName('$this'), Lazy]
     private array $availableSpeeds = [];
+    /**
+     * @var DeliveryGroup[]
+     */
+    #[Locator(methodName: 'getDeliveryGroups', className: ShoppingCart::class), FieldName('$this'), Lazy]
+    private array $deliveryGroups = [];
     #[OneToOne(targetModel: Order::class), FieldName('order_id')]
     private ?Order $order = null;
     /**
@@ -245,6 +253,22 @@ class Cart implements SavableInterface
         $this->availableSpeeds = $availableSpeeds;
     }
 
+    /**
+     * @return DeliveryGroup[]
+     */
+    public function getDeliveryGroups(): array
+    {
+        return $this->deliveryGroups;
+    }
+
+    /**
+     * @param DeliveryGroup[] $deliveryGroups
+     */
+    public function setDeliveryGroups(array $deliveryGroups): void
+    {
+        $this->deliveryGroups = $deliveryGroups;
+    }
+
     public function getOrder(): ?Order
     {
         return $this->order;
@@ -279,20 +303,22 @@ class Cart implements SavableInterface
 
     public function addProduct(Product $product, int $quantity): CartItem
     {
+        try {
+            $locator = StaticLocator::getLocator();
+        } catch (\RuntimeException $e) {
+            $locator = null;
+        }
+        $availableStock = $locator === null || $product->getId() === null
+            ? $product->getStockHolding()
+            : $locator->getClassAutoWire(ShoppingCart::class)->getAvailableStock($product, $this);
+        if ($quantity > $availableStock) {
+            throw new NotEnoughStock('Not enough stock to add ' . $quantity . ' to cart');
+        }
         foreach ($this->getItems() as $item) {
             if ($item->getProduct()->getId() === $product->getId()) {
-                if ($quantity > $product->getStockHolding()) {
-                    /**
-                     * Don't update quantity if an item will be out of stock
-                     */
-                    throw new NotEnoughStock('Not enough stock to add ' . $quantity . ' to cart');
-                }
                 $item->setQuantity($quantity);
                 return $item;
             }
-        }
-        if ($product->getStockHolding() < $quantity) {
-            throw new NotEnoughStock('Not enough stock to add ' . $quantity . ' to cart');
         }
         $items = $this->getItems();
         $item = new CartItem();
@@ -319,7 +345,7 @@ class Cart implements SavableInterface
     {
         $weight = 0;
         foreach ($this->getItems() as $item) {
-            $weight += $item->getProduct()->getPublishedDraft()->getWeight();
+            $weight += $item->getProduct()->getPublishedDraft()->getWeight() * $item->getQuantity();
         }
         return $weight;
     }
@@ -345,13 +371,59 @@ class Cart implements SavableInterface
 
     public function getShippingCostNet(): ?float
     {
-        return $this->getDeliveryCost()?->getCost();
+        $charges = $this->getDeliveryCharges();
+        return $charges ? array_sum(array_column($charges, 'amount')) : null;
     }
 
     public function getShippingCostGross(): ?float
     {
-        $cost = $this->getDeliveryCost();
-        return $cost?->getVatRate()?->addToPrice($cost->getCost()) ?? $cost?->getCost();
+        $charges = $this->getDeliveryCharges();
+        if (!$charges) {
+            return null;
+        }
+        $total = 0;
+        foreach ($charges as $charge) {
+            $total += $charge['amount'] * (1 + ($charge['vat_rate']?->getRate() ?? 0));
+        }
+        return $total;
+    }
+
+    /**
+     * @return array<int, array{amount: float, vat_rate: ?ProductVatRate}>
+     */
+    private function getDeliveryCharges(): array
+    {
+        $charges = [];
+        if ($this->getDeliveryGroups()) {
+            foreach ($this->getDeliveryGroups() as $group) {
+                array_push($charges, ...$group->getDeliveryCharges());
+            }
+            return $charges;
+        }
+
+        $delivery = $this->getDeliveryCost();
+        if ($delivery) {
+            $charges[] = ['amount' => $delivery->getCost(), 'vat_rate' => $delivery->getVatRate()];
+        }
+        $perUnit = false;
+        try {
+            StaticContainer::getContainer();
+            $perUnit = (bool) ConfigHelper::getConfigValue('cart.delivery.fixed_price_per_unit', false);
+        } catch (\RuntimeException $e) {
+            if ($e->getMessage() !== 'Container instance not available') {
+                throw $e;
+            }
+        }
+        foreach ($this->getItems() as $item) {
+            $version = $item->getProduct()->getPublishedDraft();
+            if ($version->getDeliveryPrice() !== null) {
+                $charges[] = [
+                    'amount' => $version->getDeliveryPrice() * ($perUnit ? $item->getQuantity() : 1),
+                    'vat_rate' => $delivery ? $delivery->getVatRate() : $version->getVatRate(),
+                ];
+            }
+        }
+        return $charges;
     }
 
     public function getVat(): float
@@ -361,9 +433,8 @@ class Cart implements SavableInterface
             $version = $item->getProduct()->getPublishedDraft();
             $vat += $version->getPrice() * $item->getQuantity() * $version->getVatRate()->getRate();
         }
-        $delivery = $this->getDeliveryCost();
-        if ($delivery) {
-            $vat += $delivery->getCost() * ($delivery->getVatRate()?->getRate() ?? 0);
+        foreach ($this->getDeliveryCharges() as $charge) {
+            $vat += $charge['amount'] * ($charge['vat_rate']?->getRate() ?? 0);
         }
         foreach ($this->getDiscountVatBreakdown() as $discount) {
             $vat -= $discount['amount'] * ($discount['vat_rate']?->getRate() ?? 0);
@@ -397,7 +468,7 @@ class Cart implements SavableInterface
         $weight = 0;
         foreach ($this->getItems() as $item) {
             if ($item->getProduct()->getPublishedDraft()->getDeliveryPrice() === null) {
-                $weight += $item->getProduct()->getPublishedDraft()->getWeight();
+                $weight += $item->getProduct()->getPublishedDraft()->getWeight() * $item->getQuantity();
             }
         }
         return $weight;
@@ -471,7 +542,9 @@ class Cart implements SavableInterface
         $net = $this->getItemTotalNet();
         foreach ($this->getDiscountDetails() as $discount) {
             if ($discount['free_delivery']) {
-                $allocations[] = ['amount' => $discount['amount'], 'vat_rate' => $this->getDeliveryCost()?->getVatRate()];
+                foreach ($this->getDeliveryCharges() as $charge) {
+                    $allocations[] = $charge;
+                }
                 continue;
             }
             if ($net <= 0) {
@@ -494,6 +567,11 @@ class Cart implements SavableInterface
     public function getGrandTotal(): float
     {
         return round($this->getItemTotalNet() + ($this->getShippingCostNet() ?? 0) - $this->getDiscount() + $this->getVat(), 2);
+    }
+
+    public function getGrandTotalPence(): int
+    {
+        return (int) round($this->getGrandTotal() * 100);
     }
 
     public function checkSpeed(): void
@@ -540,8 +618,20 @@ class Cart implements SavableInterface
         if (!$this->getBillingLocation()) {
             $errors[] = ['field' => 'billing_location', 'error' => 'Billing location is required'];
         }
-        if (!$this->getDeliverySpeed()) {
-            $errors[] = ['field' => 'delivery_speed', 'error' => 'Delivery type is required'];
+        if ($this->getDeliveryGroups()) {
+            foreach ($this->getDeliveryGroups() as $group) {
+                if ($group->needsSpeed() && !$group->getSelectedSpeed()) {
+                    $field = $group->getKey() === 'default' ? 'delivery_speed' : 'delivery_speed:' . $group->getCompanyId();
+                    $errors[] = ['field' => $field, 'error' => 'Delivery type is required'];
+                }
+            }
+        } elseif (!$this->getDeliverySpeed()) {
+            foreach ($this->getItems() as $item) {
+                if ($item->getProduct()->getPublishedDraft()->getDeliveryPrice() === null) {
+                    $errors[] = ['field' => 'delivery_speed', 'error' => 'Delivery type is required'];
+                    break;
+                }
+            }
         }
 
         return $errors;

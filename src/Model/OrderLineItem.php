@@ -36,6 +36,11 @@ class OrderLineItem implements SavableInterface
     #[OneToOne(targetModel: Company::class), FieldName('company_id')]
     private ?Company $company = null;
     private ?float $commissionRate = null;
+    #[OneToOne(targetModel: DeliverySpeed::class), FieldName('delivery_speed_id')]
+    private ?DeliverySpeed $deliverySpeed = null;
+    private int $restockedQuantity = 0;
+    #[FieldName('deducted_stock_quantity')]
+    private int $stockDeductedQuantity = 0;
 
     public function getId(): ?int
     {
@@ -197,5 +202,35 @@ class OrderLineItem implements SavableInterface
     public function setCommissionRate(?float $commissionRate): void
     {
         $this->commissionRate = $commissionRate;
+    }
+
+    public function getDeliverySpeed(): ?DeliverySpeed
+    {
+        return $this->deliverySpeed;
+    }
+
+    public function setDeliverySpeed(?DeliverySpeed $speed): void
+    {
+        $this->deliverySpeed = $speed;
+    }
+
+    public function getRestockedQuantity(): int
+    {
+        return $this->restockedQuantity;
+    }
+
+    public function setRestockedQuantity(int $quantity): void
+    {
+        $this->restockedQuantity = $quantity;
+    }
+
+    public function getStockDeductedQuantity(): int
+    {
+        return $this->stockDeductedQuantity;
+    }
+
+    public function setStockDeductedQuantity(int $quantity): void
+    {
+        $this->stockDeductedQuantity = $quantity;
     }
 }

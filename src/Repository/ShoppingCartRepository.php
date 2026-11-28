@@ -113,17 +113,93 @@ class ShoppingCartRepository extends DefaultRepository
         return $this->getDb()->fetchRow($select);
     }
 
-    public function getActiveStockReservationsForProductId(int $id): int
+    public function getActiveStockReservationsForProductId(int $id, ?int $excludeCartId = null, ?\DateTimeInterface $now = null): int
     {
-        $select = $this->getDb()->select('count(1) as count')->from($this->pt('cart_stock_reservation'), 'sr')
+        $select = $this->getDb()->select('COALESCE(SUM(sr.quantity), 0) as count')->from($this->pt('cart_stock_reservation'), 'sr')
             ->andWhere('sr.product_id=:id')
-            ->andWhere('sr.date_expires > NOW()')
-            ->setParameter('id', $id);
+            ->andWhere('sr.date_expires > :now')
+            ->setParameter('id', $id)
+            ->setParameter('now', ($now ?? new \DateTimeImmutable())->format('Y-m-d H:i:s'));
+        if ($excludeCartId !== null) {
+            $select->andWhere('sr.cart_id != :cart_id')->setParameter('cart_id', $excludeCartId);
+        }
 
         $count = $this->getDb()->fetchRow($select);
         if (!$count) {
             return 0;
         }
         return (int)$count['count'];
+    }
+
+    public function upsertStockReservation(int $cartId, int $productId, int $quantity, \DateTimeInterface $reservedAt, \DateTimeInterface $expiresAt): void
+    {
+        if ($quantity < 0) {
+            throw new \InvalidArgumentException('Quantity cannot be negative');
+        }
+        $this->beginTransaction();
+        try {
+            $lock = $this->getDb()->createQueryBuilder()->update($this->pt('product'))
+                ->set('stock_holding', 'stock_holding')->where('id = :id')->setParameter('id', $productId);
+            $lock->executeStatement();
+            $this->removeStockReservation($cartId, $productId);
+            if ($quantity > 0) {
+                $this->getDb()->insert($this->pt('cart_stock_reservation'), [
+                    'cart_id' => $cartId, 'product_id' => $productId, 'quantity' => $quantity,
+                    'date_reserved' => $reservedAt->format('Y-m-d H:i:s'),
+                    'date_expires' => $expiresAt->format('Y-m-d H:i:s'),
+                ]);
+            }
+            $this->endTransaction();
+        } catch (\Throwable $e) {
+            $this->rollback();
+            throw $e;
+        }
+    }
+
+    public function removeStockReservation(int $cartId, int $productId): int
+    {
+        return $this->getDb()->delete($this->pt('cart_stock_reservation'), ['cart_id' => $cartId, 'product_id' => $productId]);
+    }
+
+    public function releaseCartReservations(int $cartId): int
+    {
+        return $this->getDb()->delete($this->pt('cart_stock_reservation'), ['cart_id' => $cartId]);
+    }
+
+    public function releaseExpiredReservations(?\DateTimeInterface $now = null): int
+    {
+        return $this->getDb()->createQueryBuilder()->delete($this->pt('cart_stock_reservation'))
+            ->where('date_expires <= :now')->setParameter('now', ($now ?? new \DateTimeImmutable())->format('Y-m-d H:i:s'))
+            ->executeStatement();
+    }
+
+    public function decrementStock(int $productId, int $quantity, int $orderId, string $reference, bool $allowOversell = false): bool
+    {
+        if ($quantity <= 0 || $orderId <= 0) {
+            throw new \InvalidArgumentException('Quantity and saved order ID must be positive');
+        }
+        $this->beginTransaction();
+        try {
+            $update = $this->getDb()->createQueryBuilder()->update($this->pt('product'))
+                ->set('stock_holding', 'stock_holding - :quantity')
+                ->where('id = :id')->setParameter('quantity', $quantity)->setParameter('id', $productId);
+            if (!$allowOversell) {
+                $update->andWhere('stock_holding >= :minimum')->setParameter('minimum', $quantity);
+            }
+            if ($update->executeStatement() !== 1) {
+                $this->endTransaction();
+                return false;
+            }
+            $this->getDb()->insert($this->pt('product_stock_movement'), [
+                'product_id' => $productId, 'order_id' => $orderId,
+                'date' => (new \DateTimeImmutable())->format('Y-m-d H:i:s'),
+                'value' => -$quantity, 'comments' => 'Order ' . $reference,
+            ]);
+            $this->endTransaction();
+            return true;
+        } catch (\Throwable $e) {
+            $this->rollback();
+            throw $e;
+        }
     }
 }

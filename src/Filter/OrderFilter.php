@@ -15,6 +15,7 @@ class OrderFilter implements PageableInterface
     use Pageable, ColumnFilter;
 
     private ?Company $company = null;
+    /** @var int[]|null */
     private ?array $companyIds = null;
     private ?Customer $customer = null;
     private ?\DateTimeInterface $datePlacedStart = null;
@@ -38,11 +39,13 @@ class OrderFilter implements PageableInterface
         $this->company = $company;
     }
 
+    /** @return int[]|null */
     public function getCompanyIds(): ?array
     {
         return $this->companyIds;
     }
 
+    /** @param int[]|null $companyIds */
     public function setCompanyIds(?array $companyIds): void
     {
         $this->companyIds = $companyIds;
