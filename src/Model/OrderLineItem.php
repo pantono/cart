@@ -29,6 +29,7 @@ class OrderLineItem implements SavableInterface
     private ?ProductVatRate $vatRate = null;
     private int $quantity;
     private float $price;
+    private ?string $description = null;
     private ?\DateTimeInterface $estimatedDeliveryDate = null;
     private ?\DateTimeInterface $dateDispatched = null;
     private ?string $trackingNumber = null;
@@ -120,6 +121,16 @@ class OrderLineItem implements SavableInterface
     public function setPrice(float $price): void
     {
         $this->price = $price;
+    }
+
+    public function getDescription(): ?string
+    {
+        return $this->description;
+    }
+
+    public function setDescription(?string $description): void
+    {
+        $this->description = $description;
     }
 
     public function getEstimatedDeliveryDate(): ?\DateTimeInterface

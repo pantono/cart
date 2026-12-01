@@ -44,6 +44,7 @@ use Pantono\Cart\Exception\InsufficientStockException;
 use Pantono\Cart\Repository\OrdersRepository;
 use Pantono\Products\ProductDiscounts;
 use Pantono\Products\Exception\DiscountCodeInvalidException;
+use Pantono\Cart\Event\CartAutomaticDiscountsEvent;
 
 class ShoppingCart
 {
@@ -70,12 +71,32 @@ class ShoppingCart
 
     public function getActiveCartForSession(string $sessionId): ?Cart
     {
-        return $this->hydrator->hydrate(Cart::class, $this->repository->getActiveCartForSession($sessionId));
+        return $this->prepareCart($this->hydrator->hydrate(Cart::class, $this->repository->getActiveCartForSession($sessionId)));
     }
 
     public function getCartById(int $id): ?Cart
     {
-        return $this->hydrator->lookupRecord(Cart::class, $id);
+        return $this->prepareCart($this->hydrator->lookupRecord(Cart::class, $id));
+    }
+
+    private function prepareCart(?Cart $cart): ?Cart
+    {
+        $cart?->setDefaultAutomaticDiscountProvider(fn(Cart $cart) => $this->getAutomaticDiscountsForCart($cart));
+        return $cart;
+    }
+
+    public function getAutomaticDiscountsForCart(Cart $cart): array
+    {
+        $event = new CartAutomaticDiscountsEvent($cart);
+        $this->dispatcher->dispatch($event);
+        return $event->getDiscounts();
+    }
+
+    public function snapshotAutomaticDiscountsForPayment(Cart $cart): void
+    {
+        $this->prepareCart($cart);
+        $cart->snapshotAutomaticDiscounts();
+        $this->saveCart($cart);
     }
 
     public function getOrCreateCartForSession(string $sessionId, ?User $user = null): Cart
@@ -83,6 +104,7 @@ class ShoppingCart
         $cart = $this->getActiveCartForSession($sessionId);
         if (!$cart) {
             $cart = new Cart();
+            $this->prepareCart($cart);
             $cart->setSessionId($sessionId);
             $cart->setDateUpdated(new \DateTime);
             $cart->setDateCreated(new \DateTime);
@@ -501,6 +523,7 @@ class ShoppingCart
 
     public function saveCart(Cart $cart): void
     {
+        $this->prepareCart($cart);
         $previous = $cart->getId() ? $this->hydrator->lookupRecord(Cart::class, $cart->getId()) : null;
         $event = new PreCartSaveEvent();
         $event->setCurrent($cart);
@@ -676,6 +699,8 @@ class ShoppingCart
             $lineItem->setQuantity(1);
             $lineItem->setPrice($discount['amount']);
             $lineItem->setVatRate($discount['vat_rate']);
+            $lineItem->setDescription($discount['name'] ?? null);
+            $lineItem->setProductVersion(($discount['cart_item'] ?? null)?->getProduct()->getPublishedDraft());
             $order->addItem($lineItem);
         }
 
@@ -799,6 +824,6 @@ class ShoppingCart
 
     public function getCartFromPayment(Payment $payment): ?Cart
     {
-        return $this->hydrator->hydrate(Cart::class, $this->repository->getCartFromPayment($payment));
+        return $this->prepareCart($this->hydrator->hydrate(Cart::class, $this->repository->getCartFromPayment($payment)));
     }
 }

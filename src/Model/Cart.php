@@ -22,6 +22,7 @@ use Pantono\Contracts\Attributes\Lazy;
 use Pantono\Container\StaticContainer;
 use Pantono\Core\Helper\ConfigHelper;
 use Pantono\Hydrator\Locator\StaticLocator;
+use Pantono\Contracts\Attributes\NoSave;
 
 #[DatabaseTable('cart')]
 class Cart implements SavableInterface
@@ -76,6 +77,15 @@ class Cart implements SavableInterface
      */
     #[OneToMany(targetModel: CartStockReservation::class, mappedBy: 'cart_id')]
     private array $stockReservations = [];
+    private ?string $automaticDiscountSnapshot = null;
+    #[NoSave]
+    private $automaticDiscountProvider = null;
+    #[NoSave]
+    private $defaultAutomaticDiscountProvider = null;
+    #[NoSave]
+    private ?array $automaticDiscountCache = null;
+    #[NoSave]
+    private ?string $automaticDiscountCacheKey = null;
 
     public function getId(): ?int
     {
@@ -225,7 +235,115 @@ class Cart implements SavableInterface
 
     public function addPayment(Payment $payment): void
     {
+        $this->snapshotAutomaticDiscounts();
         $this->payments[] = $payment;
+    }
+
+    /** @param null|callable(Cart): array $provider */
+    public function setAutomaticDiscountProvider(?callable $provider): void
+    {
+        $this->automaticDiscountProvider = $provider;
+        $this->automaticDiscountCache = null;
+    }
+
+    public function setDefaultAutomaticDiscountProvider(callable $provider): void
+    {
+        if ($this->defaultAutomaticDiscountProvider === null) {
+            $this->defaultAutomaticDiscountProvider = $provider;
+            $this->automaticDiscountCache = null;
+        }
+    }
+
+    public function getAutomaticDiscountSnapshot(): ?string
+    {
+        if ($this->automaticDiscountSnapshot !== null) {
+            $snapshot = json_decode($this->automaticDiscountSnapshot, true, 512, JSON_THROW_ON_ERROR);
+            if (($snapshot['key'] ?? null) !== $this->automaticDiscountKey()) {
+                $this->automaticDiscountSnapshot = null;
+            }
+        }
+        return $this->automaticDiscountSnapshot;
+    }
+
+    public function setAutomaticDiscountSnapshot(?string $snapshot): void
+    {
+        $this->automaticDiscountSnapshot = $snapshot;
+        $this->automaticDiscountCache = null;
+    }
+
+    public function snapshotAutomaticDiscounts(): void
+    {
+        foreach ($this->getItems() as $item) {
+            if ($item->getId() === null) {
+                throw new \LogicException('Cart items must be saved before snapshotting discounts');
+            }
+        }
+        $this->automaticDiscountSnapshot = json_encode([
+            'key' => $this->automaticDiscountKey(),
+            'discounts' => $this->getAutomaticDiscounts(),
+        ], JSON_THROW_ON_ERROR);
+    }
+
+    private function automaticDiscountKey(): string
+    {
+        $items = [];
+        foreach ($this->getItems() as $item) {
+            $version = $item->getProduct()->getPublishedDraft();
+            $items[] = [$item->getId(), $item->getProduct()->getId(), $item->getQuantity(), $version->getPrice()];
+        }
+        $user = $this->getUser();
+        $userKey = $user === null ? null : ($user->getId() ?? 'object:' . spl_object_id($user));
+        return hash('sha256', json_encode([$userKey, $items], JSON_THROW_ON_ERROR));
+    }
+
+    /** @return array<int, array{cart_item_id: int, name: string, amount_net: float}> */
+    public function getAutomaticDiscounts(): array
+    {
+        $key = $this->automaticDiscountKey();
+        $snapshot = $this->getAutomaticDiscountSnapshot();
+        if ($snapshot !== null) {
+            return json_decode($snapshot, true, 512, JSON_THROW_ON_ERROR)['discounts'];
+        }
+        if ($this->automaticDiscountCache !== null && $this->automaticDiscountCacheKey === $key) {
+            return $this->automaticDiscountCache;
+        }
+        $discounts = [];
+        if ($this->getUser() !== null) {
+            if ($this->automaticDiscountProvider !== null) {
+                $discounts = ($this->automaticDiscountProvider)($this);
+            } elseif ($this->defaultAutomaticDiscountProvider !== null) {
+                $discounts = ($this->defaultAutomaticDiscountProvider)($this);
+            } else {
+                try {
+                    $locator = StaticLocator::getLocator();
+                } catch (\RuntimeException $e) {
+                    $locator = null;
+                }
+                if ($locator !== null) {
+                    $discounts = $locator->getClassAutoWire(ShoppingCart::class)->getAutomaticDiscountsForCart($this);
+                }
+            }
+        }
+        $items = [];
+        foreach ($this->getItems() as $item) {
+            if ($item->getId() !== null) {
+                $items[$item->getId()] = max(0, round($item->getProduct()->getPublishedDraft()->getPrice() * $item->getQuantity(), 2));
+            }
+        }
+        $result = [];
+        foreach ($discounts as $discount) {
+            $id = $discount['cart_item_id'];
+            if (!isset($items[$id]) || !is_string($discount['name']) || !is_numeric($discount['amount_net']) || !is_finite((float)$discount['amount_net'])) {
+                throw new \InvalidArgumentException('Invalid automatic discount');
+            }
+            $amount = min($items[$id], max(0, round((float)$discount['amount_net'], 2)));
+            $items[$id] = round($items[$id] - $amount, 2);
+            if ($amount > 0) {
+                $result[] = ['cart_item_id' => $id, 'name' => $discount['name'], 'amount_net' => $amount];
+            }
+        }
+        $this->automaticDiscountCacheKey = $key;
+        return $this->automaticDiscountCache = $result;
     }
 
     /**
@@ -484,10 +602,20 @@ class Cart implements SavableInterface
      */
     public function getDiscountLineItems(): array
     {
-        return array_map(
-            fn(array $item) => ['name' => $item['name'], 'amount' => $item['amount']],
-            $this->getDiscountDetails()
-        );
+        $result = [];
+        $automaticNames = [];
+        foreach ($this->getDiscountDetails() as $item) {
+            if (isset($item['cart_item_id'])) {
+                if (isset($automaticNames[$item['name']])) {
+                    $index = $automaticNames[$item['name']];
+                    $result[$index]['amount'] = round($result[$index]['amount'] + $item['amount'], 2);
+                    continue;
+                }
+                $automaticNames[$item['name']] = count($result);
+            }
+            $result[] = ['name' => $item['name'], 'amount' => $item['amount']];
+        }
+        return $result;
     }
 
     /**
@@ -499,21 +627,41 @@ class Cart implements SavableInterface
         $net = $this->getItemTotalNet();
         $remainingGoods = max(0, $net);
         $remainingDelivery = max(0, $this->getShippingCostNet() ?? 0);
-        foreach ($this->getCodes() as $code) {
+        $automatic = $this->getAutomaticDiscounts();
+        foreach ($automatic as $discount) {
+            $lineItems[] = ['name' => $discount['name'], 'amount' => $discount['amount_net'], 'free_delivery' => false, 'cart_item_id' => $discount['cart_item_id']];
+            $remainingGoods -= $discount['amount_net'];
+        }
+        $percentageBase = max(0, $remainingGoods);
+        $codes = $this->getCodes();
+        if ($automatic) {
+            $codes = [];
+            foreach (['percentage', 'amount', 'delivery'] as $type) {
+                foreach ($this->getCodes() as $code) {
+                    $base = $code->getCode()->getDiscount()->getBase();
+                    if (($type === 'percentage' && $base->isPercentage()) || ($type === 'amount' && $base->isAmount()) || ($type === 'delivery' && $base->isFreeDelivery())) {
+                        $codes[] = [$code, $type];
+                    }
+                }
+            }
+        } else {
+            $codes = array_map(fn($code) => [$code, null], $codes);
+        }
+        foreach ($codes as [$code, $type]) {
             $discount = $code->getCode()->getDiscount();
             if ($net < ($discount->getMinSpend() ?? 0) || ($discount->getMaxSpend() !== null && $net > $discount->getMaxSpend())) {
                 continue;
             }
-            if ($discount->getBase()->isFreeDelivery()) {
+            if (($type === null || $type === 'delivery') && $discount->getBase()->isFreeDelivery()) {
                 $lineItems[] = ['name' => 'Free Delivery (' . $code->getCode()->getCode() . ')', 'amount' => $remainingDelivery, 'free_delivery' => true];
                 $remainingDelivery = 0;
             }
-            if ($discount->getBase()->isPercentage()) {
-                $amount = min($remainingGoods, max(0, round($net * (($discount->getAmount() ?? 0) / 100), 2)));
+            if (($type === null || $type === 'percentage') && $discount->getBase()->isPercentage()) {
+                $amount = min($remainingGoods, max(0, round($percentageBase * (($discount->getAmount() ?? 0) / 100), 2)));
                 $lineItems[] = ['name' => $discount->getName(), 'amount' => $amount, 'free_delivery' => false];
                 $remainingGoods -= $amount;
             }
-            if ($discount->getBase()->isAmount()) {
+            if (($type === null || $type === 'amount') && $discount->getBase()->isAmount()) {
                 $amount = min($remainingGoods, max(0, round($discount->getAmount() ?? 0, 2)));
                 $lineItems[] = ['name' => $discount->getName(), 'amount' => $amount, 'free_delivery' => false];
                 $remainingGoods -= $amount;
@@ -531,20 +679,33 @@ class Cart implements SavableInterface
     public function getDiscountVatBreakdown(): array
     {
         $groups = [];
+        $itemGroups = [];
         foreach ($this->getItems() as $item) {
             $version = $item->getProduct()->getPublishedDraft();
             $rate = $version->getVatRate();
             $key = $rate->getId() === null ? 'rate:' . $rate->getRate() : 'id:' . $rate->getId();
             $groups[$key] ??= ['amount' => 0, 'vat_rate' => $rate];
             $groups[$key]['amount'] += $version->getPrice() * $item->getQuantity();
+            if ($item->getId() !== null) {
+                $itemGroups[$item->getId()] = ['item' => $item, 'key' => $key];
+            }
         }
 
         $allocations = [];
         $net = $this->getItemTotalNet();
         foreach ($this->getDiscountDetails() as $discount) {
+            if (isset($discount['cart_item_id'])) {
+                $group = $itemGroups[$discount['cart_item_id']];
+                $groups[$group['key']]['amount'] -= $discount['amount'];
+                $net -= $discount['amount'];
+                $allocations[] = ['amount' => $discount['amount'], 'vat_rate' => $groups[$group['key']]['vat_rate'], 'name' => $discount['name'], 'cart_item' => $group['item']];
+                continue;
+            }
             if ($discount['free_delivery']) {
-                foreach ($this->getDeliveryCharges() as $charge) {
-                    $allocations[] = $charge;
+                if ($discount['amount'] > 0) {
+                    foreach ($this->getDeliveryCharges() as $charge) {
+                        $allocations[] = $charge;
+                    }
                 }
                 continue;
             }

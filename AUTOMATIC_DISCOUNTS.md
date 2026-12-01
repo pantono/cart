@@ -1,0 +1,9 @@
+### Automatic cart discounts
+
+Listen for `Pantono\Cart\Event\CartAutomaticDiscountsEvent` and call `addDiscount($cartItemId, $name, $amountNet)` for each saved cart item. Amounts are net pounds; the cart caps them at the item's remaining net value. Guest carts do not invoke the listener. Results are cached per cart and recalculated when its user, items, quantities or item prices change. Code spend limits continue to use the original goods net.
+
+Apply the cart migrations before enabling the listener. After validating the cart and saving its items, call `ShoppingCart::snapshotAutomaticDiscountsForPayment($cart)` before calculating the amount and creating a payment. This persists the discounts used by subsequent totals and by `getCartFromPayment()` and `placeOrder()`. Alternatively, `Cart::addPayment()` snapshots the currently calculated discounts; the caller must then save the cart and payment association. Creating or associating payments outside these APIs requires the explicit snapshot call. A changed cart invalidates the snapshot and must be charged again.
+
+The snapshot freezes automatic discounts only, not product prices, VAT rates, delivery charges or code definitions. The payment integration must prevent those other payable inputs from changing between charging and ordering. The cart holds one snapshot, so do not reuse it for concurrent payments with different totals.
+
+Discount order lines expose `getDescription()` and reference the discounted product version. They have no company assignment, so the seller's product net is unchanged. Invoice and reporting consumers must display the description and account for the discount separately.
