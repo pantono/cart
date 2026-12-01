@@ -42,6 +42,8 @@ use Pantono\Customers\Model\Company;
 use Pantono\Products\Model\Product;
 use Pantono\Cart\Exception\InsufficientStockException;
 use Pantono\Cart\Repository\OrdersRepository;
+use Pantono\Products\ProductDiscounts;
+use Pantono\Products\Exception\DiscountCodeInvalidException;
 
 class ShoppingCart
 {
@@ -49,18 +51,21 @@ class ShoppingCart
     private Hydrator $hydrator;
     private EventDispatcher $dispatcher;
     private Customers $customers;
+    private ProductDiscounts $discounts;
 
     public function __construct(
         ShoppingCartRepository $repository,
         Hydrator               $hydrator,
         EventDispatcher        $dispatcher,
-        Customers              $customers
+        Customers              $customers,
+        ProductDiscounts       $discounts
     )
     {
         $this->repository = $repository;
         $this->hydrator = $hydrator;
         $this->dispatcher = $dispatcher;
         $this->customers = $customers;
+        $this->discounts = $discounts;
     }
 
     public function getActiveCartForSession(string $sessionId): ?Cart
@@ -115,6 +120,35 @@ class ShoppingCart
     public function getCodesForCart(Cart $cart): array
     {
         return $this->hydrator->hydrateSet(CartCode::class, $this->repository->getCodesForCart($cart));
+    }
+
+    /**
+     * @return array<int, array{code: \Pantono\Products\Model\DiscountCode, reason: string, message: string}>
+     */
+    public function validateCodes(Cart $cart, ?int $customerId): array
+    {
+        $removed = [];
+        $valid = [];
+        $goodsNetPence = (int)round($cart->getItemTotalNet() * 100);
+        foreach ($cart->getCodes() as $cartCode) {
+            $code = $cartCode->getCode();
+            $current = $code->getId() === null ? $code : $this->discounts->getDiscountCodeById($code->getId());
+            try {
+                if ($current === null) {
+                    throw new DiscountCodeInvalidException(DiscountCodeInvalidException::INACTIVE, "This code isn't available.");
+                }
+                $this->discounts->validateCode($current, $customerId, $goodsNetPence);
+                $cartCode->setCode($current);
+                $valid[] = $cartCode;
+            } catch (DiscountCodeInvalidException $exception) {
+                $removed[] = ['code' => $code, 'reason' => $exception->getReason(), 'message' => $exception->getMessage()];
+            }
+        }
+        if ($removed) {
+            $cart->setCodes($valid);
+            $this->saveCart($cart);
+        }
+        return $removed;
     }
 
     /**

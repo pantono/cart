@@ -9,7 +9,7 @@
     "pantono/phinx": "^0.16",
     "pantono/database": "^1.0",
     "pantono/core": "^1.0",
-    "pantono/products": "^1.0",
+    "pantono/products": "^1.0.221",
     "pantono/locations": "^1.0",
     "pantono/payments": "^1.0",
     "pantono/customers": "^1.0",

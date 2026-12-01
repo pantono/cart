@@ -20,6 +20,7 @@ use Pantono\Customers\Customers;
 use Pantono\Hydrator\Hydrator;
 use Pantono\Locations\Model\{Country, Location};
 use Pantono\Products\Model\{Discount, DiscountBase, DiscountCode, Product, ProductVatRate, ProductVersion};
+use Pantono\Products\ProductDiscounts;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\EventDispatcher\EventDispatcher;
@@ -87,6 +88,38 @@ class TotalsTest extends TestCase
         $code->getCode()->getDiscount()->setMinSpend(101);
         self::assertSame([], $cart->getDiscountLineItems());
         self::assertSame(120.0, $cart->getGrandTotal());
+    }
+
+    public function testAmountDiscountIsCappedAtGoodsTotal(): void
+    {
+        $cart = $this->cart([[15, 1, 0.2]], null, null);
+        $cart->setCodes([$this->discount('amount', 20)]);
+        self::assertSame(15.0, $cart->getDiscount());
+        self::assertSame(0.0, $cart->getGrandTotal());
+        self::assertSame(0.0, $this->convert($cart)->getGrandTotal());
+    }
+
+    public function testStackedDiscountsCannotExceedGoodsAndDelivery(): void
+    {
+        $cart = $this->cart([[15, 1, 0.2]], 10, 0.2);
+        $cart->setCodes([$this->discount('percentage', 50), $this->discount('amount', 20), $this->discount('delivery', 0), $this->discount('delivery', 0)]);
+        self::assertSame(25.0, $cart->getDiscount());
+        self::assertSame(0.0, $cart->getGrandTotal());
+        self::assertSame(0.0, $this->convert($cart)->getGrandTotal());
+    }
+
+    public function testDeliveryDiscountHonoursSpendBounds(): void
+    {
+        $cart = $this->cart([[50, 1, 0]], 10, 0);
+        $code = $this->discount('delivery', 0);
+        $cart->setCodes([$code]);
+        $code->getCode()->getDiscount()->setMinSpend(100);
+        self::assertSame(0.0, $cart->getDiscount());
+        $code->getCode()->getDiscount()->setMinSpend(50);
+        $code->getCode()->getDiscount()->setMaxSpend(50);
+        self::assertSame(10.0, $cart->getDiscount());
+        $code->getCode()->getDiscount()->setMaxSpend(49);
+        self::assertSame(0.0, $cart->getDiscount());
     }
 
     public static function lineCases(): array
@@ -211,7 +244,8 @@ class TotalsTest extends TestCase
             $this->createStub(ShoppingCartRepository::class),
             $hydrator,
             new EventDispatcher(),
-            $this->createStub(Customers::class)
+            $this->createStub(Customers::class),
+            $this->createStub(ProductDiscounts::class)
         );
         return $service->convertCartToOrder($cart);
     }

@@ -11,6 +11,7 @@ use Pantono\Database\Traits\SavableModel;
 use Pantono\Contracts\Attributes\Locator;
 use Pantono\Cart\ShoppingCart;
 use Pantono\Products\Model\DiscountCode;
+use Pantono\Products\ProductDiscounts;
 use Pantono\Payments\Model\Payment;
 use Pantono\Products\Model\Product;
 use Pantono\Products\Model\ProductVatRate;
@@ -279,19 +280,14 @@ class Cart implements SavableInterface
         $this->order = $order;
     }
 
-    public function addCode(DiscountCode $code): bool
+    public function addCode(DiscountCode $code, ProductDiscounts $discounts, ?int $customerId = null): bool
     {
         foreach ($this->getCodes() as $cartCode) {
-            if ($code->getDiscount()->getId() === $cartCode->getCode()->getDiscount()->getId()) {
-                return false;
+            if ($code->getDiscount() !== null && $code->getDiscount()->getId() !== null && $code->getDiscount()->getId() === $cartCode->getCode()?->getDiscount()?->getId()) {
+                return true;
             }
         }
-        if ($code->getStartDate() > new \DateTime) {
-            return false;
-        }
-        if ($code->getEndDate() < new \DateTime) {
-            return false;
-        }
+        $discounts->validateCode($code, $customerId, (int)round($this->getItemTotalNet() * 100));
         $codes = $this->getCodes();
         $cartCode = new CartCode();
         $cartCode->setCode($code);
@@ -500,22 +496,27 @@ class Cart implements SavableInterface
     private function getDiscountDetails(): array
     {
         $lineItems = [];
+        $net = $this->getItemTotalNet();
+        $remainingGoods = max(0, $net);
+        $remainingDelivery = max(0, $this->getShippingCostNet() ?? 0);
         foreach ($this->getCodes() as $code) {
             $discount = $code->getCode()->getDiscount();
+            if ($net < ($discount->getMinSpend() ?? 0) || ($discount->getMaxSpend() !== null && $net > $discount->getMaxSpend())) {
+                continue;
+            }
             if ($discount->getBase()->isFreeDelivery()) {
-                $lineItems[] = ['name' => 'Free Delivery (' . $code->getCode()->getCode() . ')', 'amount' => $this->getShippingCostNet() ?? 0, 'free_delivery' => true];
+                $lineItems[] = ['name' => 'Free Delivery (' . $code->getCode()->getCode() . ')', 'amount' => $remainingDelivery, 'free_delivery' => true];
+                $remainingDelivery = 0;
             }
             if ($discount->getBase()->isPercentage()) {
-                $net = $this->getItemTotalNet();
-                if ($net >= ($discount->getMinSpend() ?? 0)) {
-                    $lineItems[] = ['name' => $discount->getName(), 'amount' => round($net * ($discount->getAmount() / 100), 2), 'free_delivery' => false];
-                }
+                $amount = min($remainingGoods, max(0, round($net * (($discount->getAmount() ?? 0) / 100), 2)));
+                $lineItems[] = ['name' => $discount->getName(), 'amount' => $amount, 'free_delivery' => false];
+                $remainingGoods -= $amount;
             }
             if ($discount->getBase()->isAmount()) {
-                $net = $this->getItemTotalNet();
-                if ($net >= ($discount->getMinSpend() ?? 0)) {
-                    $lineItems[] = ['name' => $discount->getName(), 'amount' => round($discount->getAmount() ?? 0, 2), 'free_delivery' => false];
-                }
+                $amount = min($remainingGoods, max(0, round($discount->getAmount() ?? 0, 2)));
+                $lineItems[] = ['name' => $discount->getName(), 'amount' => $amount, 'free_delivery' => false];
+                $remainingGoods -= $amount;
             }
         }
         return $lineItems;
