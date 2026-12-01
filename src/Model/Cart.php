@@ -78,10 +78,13 @@ class Cart implements SavableInterface
     #[OneToMany(targetModel: CartStockReservation::class, mappedBy: 'cart_id')]
     private array $stockReservations = [];
     private ?string $automaticDiscountSnapshot = null;
+    /** @var null|\Closure(Cart): array<int, array{cart_item_id: int, name: string, amount_net: float}> */
     #[NoSave]
-    private $automaticDiscountProvider = null;
+    private ?\Closure $automaticDiscountProvider = null;
+    /** @var null|\Closure(Cart): array<int, array{cart_item_id: int, name: string, amount_net: float}> */
     #[NoSave]
-    private $defaultAutomaticDiscountProvider = null;
+    private ?\Closure $defaultAutomaticDiscountProvider = null;
+    /** @var null|array<int, array{cart_item_id: int, name: string, amount_net: float}> */
     #[NoSave]
     private ?array $automaticDiscountCache = null;
     #[NoSave]
@@ -239,17 +242,18 @@ class Cart implements SavableInterface
         $this->payments[] = $payment;
     }
 
-    /** @param null|callable(Cart): array $provider */
+    /** @param null|callable(Cart): array<int, array{cart_item_id: int, name: string, amount_net: float}> $provider */
     public function setAutomaticDiscountProvider(?callable $provider): void
     {
-        $this->automaticDiscountProvider = $provider;
+        $this->automaticDiscountProvider = $provider === null ? null : \Closure::fromCallable($provider);
         $this->automaticDiscountCache = null;
     }
 
+    /** @param callable(Cart): array<int, array{cart_item_id: int, name: string, amount_net: float}> $provider */
     public function setDefaultAutomaticDiscountProvider(callable $provider): void
     {
         if ($this->defaultAutomaticDiscountProvider === null) {
-            $this->defaultAutomaticDiscountProvider = $provider;
+            $this->defaultAutomaticDiscountProvider = \Closure::fromCallable($provider);
             $this->automaticDiscountCache = null;
         }
     }
@@ -291,6 +295,7 @@ class Cart implements SavableInterface
             $version = $item->getProduct()->getPublishedDraft();
             $items[] = [$item->getId(), $item->getProduct()->getId(), $item->getQuantity(), $version->getPrice()];
         }
+        usort($items, static fn(array $a, array $b) => [$a[0], $a[1]] <=> [$b[0], $b[1]]);
         $user = $this->getUser();
         $userKey = $user === null ? null : ($user->getId() ?? 'object:' . spl_object_id($user));
         return hash('sha256', json_encode([$userKey, $items], JSON_THROW_ON_ERROR));
@@ -619,7 +624,7 @@ class Cart implements SavableInterface
     }
 
     /**
-     * @return array<int, array{name: string, amount: float, free_delivery: bool}>
+     * @return array<int, array{name: string, amount: float, free_delivery: bool, cart_item_id?: int}>
      */
     private function getDiscountDetails(): array
     {
@@ -630,7 +635,7 @@ class Cart implements SavableInterface
         $automatic = $this->getAutomaticDiscounts();
         foreach ($automatic as $discount) {
             $lineItems[] = ['name' => $discount['name'], 'amount' => $discount['amount_net'], 'free_delivery' => false, 'cart_item_id' => $discount['cart_item_id']];
-            $remainingGoods -= $discount['amount_net'];
+            $remainingGoods = max(0, round($remainingGoods - $discount['amount_net'], 2));
         }
         $percentageBase = max(0, $remainingGoods);
         $codes = $this->getCodes();
@@ -659,12 +664,12 @@ class Cart implements SavableInterface
             if (($type === null || $type === 'percentage') && $discount->getBase()->isPercentage()) {
                 $amount = min($remainingGoods, max(0, round($percentageBase * (($discount->getAmount() ?? 0) / 100), 2)));
                 $lineItems[] = ['name' => $discount->getName(), 'amount' => $amount, 'free_delivery' => false];
-                $remainingGoods -= $amount;
+                $remainingGoods = max(0, round($remainingGoods - $amount, 2));
             }
             if (($type === null || $type === 'amount') && $discount->getBase()->isAmount()) {
                 $amount = min($remainingGoods, max(0, round($discount->getAmount() ?? 0, 2)));
                 $lineItems[] = ['name' => $discount->getName(), 'amount' => $amount, 'free_delivery' => false];
-                $remainingGoods -= $amount;
+                $remainingGoods = max(0, round($remainingGoods - $amount, 2));
             }
         }
         return $lineItems;
@@ -674,7 +679,7 @@ class Cart implements SavableInterface
      * Allocate net discounts to the VAT rates of the charges they reduce.
      * These allocations are also persisted as discount lines when ordering.
      *
-     * @return array<int, array{amount: float, vat_rate: ?ProductVatRate}>
+     * @return array<int, array{amount: float, vat_rate: ?ProductVatRate, name?: string, cart_item?: CartItem}>
      */
     public function getDiscountVatBreakdown(): array
     {

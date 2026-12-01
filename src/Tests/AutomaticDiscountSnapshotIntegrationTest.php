@@ -6,8 +6,10 @@ use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Tools\DsnParser;
 use Pantono\Authentication\Model\User;
+use Pantono\Cart\Event\PostOrderSaveEvent;
 use Pantono\Cart\Model\Cart;
 use Pantono\Cart\Model\CartItem;
+use Pantono\Cart\Model\Order;
 use Pantono\Cart\Model\OrderLineItemType;
 use Pantono\Cart\Orders;
 use Pantono\Cart\Repository\ShoppingCartRepository;
@@ -63,10 +65,13 @@ class AutomaticDiscountSnapshotIntegrationTest extends TestCase
             $db->executeStatement('CREATE TEMPORARY TABLE cart_item (id INTEGER PRIMARY KEY, cart_id INTEGER, product_id INTEGER, quantity INTEGER, date_added TEXT)');
             $db->executeStatement('CREATE TEMPORARY TABLE cart_payment (cart_id INTEGER, payment_id INTEGER)');
             $db->executeStatement('CREATE TEMPORARY TABLE cart_code (cart_id INTEGER, code_id INTEGER, date_added TEXT)');
-            $db->executeStatement('CREATE TEMPORARY TABLE order_line_item (id INTEGER PRIMARY KEY, order_id INTEGER, type_id INTEGER, product_version_id INTEGER, status_id INTEGER, vat_rate_id INTEGER, quantity INTEGER, price REAL, description TEXT, estimated_delivery_date TEXT, date_dispatched TEXT, tracking_number TEXT, tracking_type TEXT, company_id INTEGER, commission_rate REAL, delivery_speed_id INTEGER, restocked_quantity INTEGER, deducted_stock_quantity INTEGER)');
+            $idColumn = $postgres ? 'SERIAL PRIMARY KEY' : 'INTEGER PRIMARY KEY';
+            $db->executeStatement('CREATE TEMPORARY TABLE "order" (id ' . $idColumn . ', date_created TEXT, date_updated TEXT, reference TEXT, status_id INTEGER, delivery_location_id INTEGER, billing_location_id INTEGER, delivery_speed_id INTEGER, customer_id INTEGER, order_folder_id INTEGER, forename TEXT, surname TEXT, email TEXT, telephone TEXT, delivery_notes TEXT)');
+            $db->executeStatement('CREATE TEMPORARY TABLE order_line_item (id ' . $idColumn . ', order_id INTEGER, type_id INTEGER, product_version_id INTEGER, status_id INTEGER, vat_rate_id INTEGER, quantity INTEGER, price REAL, description TEXT, estimated_delivery_date TEXT, date_dispatched TEXT, tracking_number TEXT, tracking_type TEXT, company_id INTEGER, commission_rate REAL, delivery_speed_id INTEGER, restocked_quantity INTEGER, deducted_stock_quantity INTEGER)');
+            $db->executeStatement('CREATE TEMPORARY TABLE order_payment (order_id INTEGER, payment_id INTEGER)');
+            $db->executeStatement('CREATE TEMPORARY TABLE order_flag (order_id INTEGER, flag_type_id INTEGER)');
             $db->executeStatement("INSERT INTO cart (id, session_id, user_id) VALUES (1, 'snapshot-session', 42)");
             $db->executeStatement("INSERT INTO cart_item (id, cart_id, product_id, quantity, date_added) VALUES (2, 1, 7, 2, '2026-01-01 00:00:00')");
-            $db->executeStatement('INSERT INTO order_line_item (id, order_id) VALUES (5, 9)');
 
             $repository = new ShoppingCartRepository($adapter);
             $cart = $this->cartFromRow($db->fetchAssociative('SELECT * FROM cart WHERE id = 1'), $db);
@@ -88,7 +93,11 @@ class AutomaticDiscountSnapshotIntegrationTest extends TestCase
 
             $hydrator = $this->createStub(Hydrator::class);
             $hydrator->method('hydrate')->willReturnCallback(fn(string $class, ?array $row) => $row === null ? null : $this->cartFromRow($row, $db));
-            $hydrator->method('lookupRecord')->willReturnCallback(function (string $class, int $id) {
+            $savedOrder = null;
+            $hydrator->method('lookupRecord')->willReturnCallback(function (string $class, int $id) use (&$savedOrder) {
+                if ($class === Order::class) {
+                    return $savedOrder && $savedOrder->getId() === $id ? $savedOrder : null;
+                }
                 if ($class !== OrderLineItemType::class) {
                     return null;
                 }
@@ -99,7 +108,11 @@ class AutomaticDiscountSnapshotIntegrationTest extends TestCase
                 $type->setDiscount($id === Orders::LINE_TYPE_DISCOUNT);
                 return $type;
             });
-            $service = new ShoppingCart($repository, $hydrator, new EventDispatcher(), $this->createStub(Customers::class), $this->createStub(ProductDiscounts::class));
+            $dispatcher = new EventDispatcher();
+            $dispatcher->addListener(PostOrderSaveEvent::class, function (PostOrderSaveEvent $event) use (&$savedOrder): void {
+                $savedOrder = $event->getCurrent();
+            });
+            $service = new ShoppingCart($repository, $hydrator, $dispatcher, $this->createStub(Customers::class), $this->createStub(ProductDiscounts::class));
             $reloaded = $service->getCartFromPayment($payment);
             self::assertInstanceOf(Cart::class, $reloaded);
             self::assertNotSame($cart, $reloaded);
@@ -118,10 +131,25 @@ class AutomaticDiscountSnapshotIntegrationTest extends TestCase
             self::assertCount(1, $discountLines);
             self::assertSame('Member saving', $discountLines[0]->getDescription());
             self::assertSame(-5.0, $discountLines[0]->getLineTotal());
-            $discountLines[0]->setId(5);
-            $discountLines[0]->setOrderId(9);
-            $repository->saveModel($discountLines[0]);
-            self::assertSame('Member saving', $db->fetchOne('SELECT description FROM order_line_item WHERE id = 5'));
+            $placed = $service->placeOrder($reloaded);
+            self::assertNotNull($placed->getId());
+            self::assertSame(24.0, $placed->getGrandTotal());
+            self::assertSame($placed->getId(), (int)$db->fetchOne('SELECT order_id FROM cart WHERE id = 1'));
+            self::assertSame(33, (int)$db->fetchOne('SELECT payment_id FROM order_payment WHERE order_id = ?', [$placed->getId()]));
+            $storedDiscount = $db->fetchAssociative('SELECT * FROM order_line_item WHERE order_id = ? AND type_id = ?', [$placed->getId(), Orders::LINE_TYPE_DISCOUNT]);
+            self::assertIsArray($storedDiscount);
+            self::assertSame('Member saving', $storedDiscount['description']);
+            self::assertSame(5.0, (float)$storedDiscount['price']);
+            self::assertSame(1, (int)$storedDiscount['quantity']);
+            self::assertSame(1, (int)$storedDiscount['vat_rate_id']);
+            self::assertEqualsWithDelta(24.0, (float)$db->fetchOne('SELECT SUM((CASE WHEN type_id = ? THEN -ABS(price) ELSE price END) * quantity * 1.2) FROM order_line_item WHERE order_id = ?', [Orders::LINE_TYPE_DISCOUNT, $placed->getId()]), 0.00001);
+            $reloaded->setOrder(null);
+            self::assertSame($placed, $service->placeOrder($reloaded));
+            self::assertSame(1, (int)$db->fetchOne('SELECT COUNT(*) FROM "order"'));
+            self::assertSame(3, (int)$db->fetchOne('SELECT COUNT(*) FROM order_line_item WHERE order_id = ?', [$placed->getId()]));
+            self::assertSame(1, (int)$db->fetchOne('SELECT COUNT(*) FROM order_line_item WHERE order_id = ? AND type_id = ?', [$placed->getId(), Orders::LINE_TYPE_DISCOUNT]));
+            self::assertSame(1, (int)$db->fetchOne('SELECT COUNT(*) FROM order_payment WHERE order_id = ?', [$placed->getId()]));
+            self::assertFalse($db->isTransactionActive());
 
             $reloaded->getItems()[0]->setQuantity(3);
             self::assertNull($reloaded->getAutomaticDiscountSnapshot());

@@ -85,6 +85,7 @@ class ShoppingCart
         return $cart;
     }
 
+    /** @return array<int, array{cart_item_id: int, name: string, amount_net: float}> */
     public function getAutomaticDiscountsForCart(Cart $cart): array
     {
         $event = new CartAutomaticDiscountsEvent($cart);

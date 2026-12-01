@@ -7,6 +7,7 @@ use Symfony\Contracts\EventDispatcher\Event;
 
 final class CartAutomaticDiscountsEvent extends Event
 {
+    /** @var array<int, array{cart_item_id: int, name: string, amount_net: float}> */
     private array $discounts = [];
 
     public function __construct(private readonly Cart $cart)
@@ -23,6 +24,7 @@ final class CartAutomaticDiscountsEvent extends Event
         $this->discounts[] = ['cart_item_id' => $cartItemId, 'name' => $name, 'amount_net' => $amountNet];
     }
 
+    /** @return array<int, array{cart_item_id: int, name: string, amount_net: float}> */
     public function getDiscounts(): array
     {
         return $this->discounts;
