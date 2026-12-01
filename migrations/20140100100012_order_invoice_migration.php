@@ -9,7 +9,7 @@ final class OrderInvoiceMigration extends BasePantonoMigration
     {
         $this->tablePrefix('order_invoice')
             ->addLinkedColumn('order_id', $this->addTablePrefix('order'), 'id')
-            ->addLinkedColumn('file_id', $this->addTablePrefix('stored_files'), 'id')
+            ->addLinkedColumn('file_id', $this->addTablePrefix('stored_file'), 'id')
             ->addLinkedColumn('company_id', $this->addTablePrefix('company'), 'id', ['null' => true])
             ->addColumn('date', 'datetime')
             ->addColumn('invoice_ref', 'string')
